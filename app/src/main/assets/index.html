@@ -125,7 +125,9 @@ let rascunho = ler(K_RASCUNHO);
 let atual = rascunho ? rascunho.letra : (estado ? estado.proximo : null);
 let escolhido = !!rascunho; // o usuário já está num treino; a planilha não troca a tela
 let telaFeito = false;
-let enviando = false;
+let envio = null; // envio da fila em andamento
+let mudancas = 0; // treinos salvos ou pulados desde que o app abriu
+let erroPlanilha = ''; // último erro vindo da planilha (não é falta de internet)
 
 function chave() { return CFG.chave || ler(K_CHAVE) || ''; }
 
@@ -136,13 +138,28 @@ function gravar(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catc
 // ---------- conversa com a planilha ----------
 async function api(corpo) {
   if (!CFG.url) throw new Error('App sem configuração da planilha');
-  const r = await fetch(CFG.url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify(Object.assign({ chave: chave() }, corpo))
-  });
-  const j = await r.json();
-  if (!j.ok) { const err = new Error(j.erro || 'Erro na planilha'); err.chaveInvalida = /chave/i.test(j.erro || ''); throw err; }
+  let r;
+  try {
+    r = await fetch(CFG.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(Object.assign({ chave: chave() }, corpo))
+    });
+  } catch (err) {
+    erroPlanilha = ''; // sem internet: não é culpa da planilha
+    throw err;
+  }
+  // Daqui em diante a internet funcionou: qualquer problema é da planilha
+  let j;
+  try { j = await r.json(); } catch (e) { j = { ok: false, erro: 'resposta inesperada do Google' }; }
+  if (!j.ok) {
+    const err = new Error(j.erro || 'erro sem descrição');
+    err.daPlanilha = true;
+    err.chaveInvalida = /chave/i.test(j.erro || '');
+    erroPlanilha = err.message;
+    throw err;
+  }
+  erroPlanilha = '';
   return j.estado;
 }
 
@@ -150,11 +167,13 @@ async function atualizar() {
   if (!chave()) { telaChave(); return; }
   try {
     await enviarFila();
+    const antes = mudancas;
     const e = await api({ acao: 'estado' });
-    receber(e);
+    // Se um treino foi salvo enquanto a resposta vinha, ela já está velha
+    if (antes === mudancas) receber(e);
   } catch (err) {
     if (err.chaveInvalida) { telaChave('Essa chave não foi aceita pela planilha. Confira e cole de novo.'); return; }
-    if (!estado) { telaErro('Sem conexão com a planilha. Abra o app de novo quando tiver internet.'); return; }
+    if (!estado) { telaErro(err.daPlanilha ? 'A planilha respondeu com erro: ' + err.message : 'Sem conexão com a planilha. Abra o app de novo quando tiver internet.'); return; }
   }
   if (!telaFeito) render('manter');
 }
@@ -183,20 +202,23 @@ function salvarChave() {
   atualizar();
 }
 
-// Envia, na ordem, os treinos guardados sem internet
-async function enviarFila() {
-  if (enviando || !fila.length) return;
-  enviando = true;
-  try {
-    while (fila.length) {
-      const e = await api(fila[0]);
-      fila.shift();
-      gravar(K_FILA, fila);
-      receber(e);
+// Envia, na ordem, os treinos guardados no celular. Se já há um envio em andamento, espera por ele.
+function enviarFila() {
+  if (envio) return envio;
+  if (!fila.length) return Promise.resolve();
+  envio = (async () => {
+    try {
+      while (fila.length) {
+        const e = await api(fila[0]);
+        fila.shift();
+        gravar(K_FILA, fila);
+        receber(e);
+      }
+    } finally {
+      envio = null;
     }
-  } finally {
-    enviando = false;
-  }
+  })();
+  return envio;
 }
 
 window.aoVoltar = () => { if (estado) atualizar(); };
@@ -204,7 +226,9 @@ window.addEventListener('online', () => atualizar());
 
 // ---------- telas ----------
 function treinoAtual() { return estado.treinos.find(t => t.letra === atual) || estado.treinos[0]; }
-function passo() { return atual === 'A' || atual === 'D' ? 2.5 : 1; }
+// Pernas e glúteos sobem 2,5 kg; o resto sobe 1 kg. Vale o nome do exercício, não o treino.
+const PERNA = /agachamento|leg press|flexora|extensora|b[uú]lgaro|panturrilha|terra|stiff|p[eé]lvica|quadril|hip thrust|gl[uú]teo|abdutora|abdu[cç][aã]o|adutora|step-?up|passada|avan[cç]o/i;
+function passo(i) { return PERNA.test(treinoAtual().exercicios[i].nome) ? 2.5 : 1; }
 function fmt(n) { return n === '' || n === null || n === undefined || isNaN(n) ? '' : String(Math.round(n * 100) / 100).replace('.', ','); }
 function num(s) { s = String(s).trim().replace(',', '.'); return s === '' ? '' : Number(s); }
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
@@ -219,7 +243,8 @@ function render(modo) {
   atual = t.letra;
   const e = estado;
   let topo = `<div class="topo"><span class="pill">${e.semana >= 1 ? 'Semana ' + Math.min(e.semana, e.totalSemanas) + ' de ' + e.totalSemanas : 'Antes do ciclo'}</span><span>${new Date().toLocaleDateString('pt-BR', { weekday: 'long', day: '2-digit', month: '2-digit' })}</span></div>`;
-  if (fila.length) topo += `<div class="fila">${fila.length === 1 ? '1 treino guardado' : fila.length + ' treinos guardados'} no celular. Vai para a planilha quando tiver internet.</div>`;
+  if (fila.length) topo += `<div class="fila">${fila.length === 1 ? '1 treino guardado' : fila.length + ' treinos guardados'} no celular. ${erroPlanilha ? 'A planilha respondeu com erro: ' + esc(erroPlanilha) + '. O app tenta de novo quando você voltar a ele.' : 'Vai para a planilha quando tiver internet.'}</div>`;
+  else if (erroPlanilha) topo += `<div class="aviso">A planilha respondeu com erro: ${esc(erroPlanilha)}. Os dados abaixo podem estar desatualizados.</div>`;
   if (e.semana < 1) topo += `<div class="info">O ciclo começa em ${e.inicioCiclo}.</div>`;
   if (e.semana > e.totalSemanas) topo += `<div class="info">O ciclo terminou. Hora de montar o próximo na planilha.</div>`;
   if (e.semanaLeve) topo += `<div class="aviso"><b>Semana leve:</b> faça metade das séries, com a mesma carga.</div>`;
@@ -379,7 +404,7 @@ function trocar(l) { atual = l; escolhido = true; render(); }
 function somar(i, dir) {
   const el = document.getElementById('c' + i);
   const v = num(el.value);
-  el.value = fmt(Math.max(0, (v === '' ? 0 : v) + dir * passo()));
+  el.value = fmt(Math.max(0, (v === '' ? 0 : v) + dir * passo(i)));
   salvarRascunho();
 }
 
@@ -411,17 +436,21 @@ function confirmarPular() {
     `Treino ${atual} pulado`, 'Ficou anotado no Registro.');
 }
 
-// Tenta enviar na hora; sem internet, guarda no celular e mostra como feito
+// Tenta enviar na hora; se não der, guarda no celular e mostra como feito
 async function registrar(pedido, titulo, texto) {
   ocupado(true);
   apagarRascunho();
+  mudancas++;
   fila.push(pedido);
   gravar(K_FILA, fila);
-  let online = true;
-  try { await enviarFila(); } catch (err) { online = false; }
-  if (!online) aplicarLocal(pedido);
+  let falha = null;
+  try { await enviarFila(); } catch (err) { falha = err; }
+  if (falha) aplicarLocal(pedido);
   ocupado(false);
-  feito(titulo, online ? texto + ' Já está na planilha.' : texto + ' Sem internet: fica guardado no celular e vai para a planilha sozinho depois.');
+  feito(titulo, texto + ' ' + (!falha ? 'Já está na planilha.'
+    : falha.chaveInvalida ? 'A planilha não aceitou a chave do app. O treino está guardado no celular; toque em Ver próximo treino para colar a chave de novo.'
+    : falha.daPlanilha ? 'A planilha respondeu com erro: ' + falha.message + '. O treino está guardado no celular e o app tenta de novo depois.'
+    : 'Sem internet: fica guardado no celular e vai para a planilha sozinho depois.'));
 }
 
 // Atualiza a tela sem a planilha: avança o treino e põe no histórico
@@ -451,9 +480,11 @@ function feito(titulo, texto) {
   document.getElementById('app').innerHTML = `<div class="centro"><div class="grande">✅</div>
     <h1 style="margin:0">${esc(titulo)}</h1><div style="color:var(--muted)">${esc(texto)}</div>
     <div class="info" style="width:100%">Próximo: <b>Treino ${prox.letra}</b> · ${esc(prox.foco)}</div>
-    <button class="btn prim" style="width:100%" onclick="render()">Ver próximo treino</button></div>`;
+    <button class="btn prim" style="width:100%" onclick="verProximo()">Ver próximo treino</button></div>`;
   window.scrollTo(0, 0);
 }
+
+function verProximo() { render(); if (fila.length) atualizar(); }
 
 // Botão voltar do Android: fecha o painel de pular ou sai da tela de sucesso
 window.voltar = () => {
